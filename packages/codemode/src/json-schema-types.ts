@@ -7,11 +7,146 @@ import {
   quoteProp
 } from "./utils";
 
+export interface RefAliasCollector {
+  /** Maps canonical schema signature -> emitted TS alias name for cross-tool dedup. */
+  bySignature: Map<string, string>;
+  /** Maps resolved schema object identity -> assigned TS alias name (also guards recursion). */
+  byObject: Map<object, string>;
+  /** Allocated identifier names to avoid collisions across tools and global TS types. */
+  usedNames: Set<string>;
+  /** Emitted `type Alias = ...` declarations in deterministic order. */
+  declarations: string[];
+  /** When true, emit named aliases for all `$ref` targets; otherwise only hoist recursive refs. */
+  hoistAll: boolean;
+  /** Objects discovered to participate in a recursive cycle (used when hoistAll is false). */
+  recursiveTargets: Set<object>;
+}
+
 export interface ConversionContext {
   root: JSONSchema7;
   depth: number;
   seen: Set<unknown>;
   maxDepth: number;
+  refAliases?: RefAliasCollector;
+}
+
+const RESERVED_TYPE_NAMES = new Set([
+  "any",
+  "Array",
+  "bigint",
+  "boolean",
+  "never",
+  "null",
+  "number",
+  "object",
+  "Promise",
+  "Record",
+  "string",
+  "symbol",
+  "undefined",
+  "unknown",
+  "void"
+]);
+
+function createRefAliasCollector(
+  hoistAll: boolean,
+  initialUsedNames?: Iterable<string>
+): RefAliasCollector {
+  const usedNames = new Set<string>(RESERVED_TYPE_NAMES);
+  if (initialUsedNames) {
+    for (const name of initialUsedNames) {
+      usedNames.add(name);
+    }
+  }
+  return {
+    bySignature: new Map(),
+    byObject: new Map(),
+    usedNames,
+    declarations: [],
+    hoistAll,
+    recursiveTargets: new Set()
+  };
+}
+
+function allocateRefTypeName(
+  ref: string,
+  collector: RefAliasCollector
+): string {
+  const rawSegment =
+    ref === "#"
+      ? "Root"
+      : (ref
+          .slice(2)
+          .split("/")
+          .pop()
+          ?.replace(/~1/g, "/")
+          .replace(/~0/g, "~") ?? "Ref");
+  let base = toPascalCase(sanitizeToolName(rawSegment));
+  if (!base || base === "_") base = "Ref";
+  let candidate = base;
+  let counter = 2;
+  while (collector.usedNames.has(candidate)) {
+    candidate = `${base}${counter++}`;
+  }
+  collector.usedNames.add(candidate);
+  return candidate;
+}
+
+/**
+ * Produce a cycle-safe canonical signature for a resolved schema so identical
+ * `$defs` / `definitions` targets deduplicate across tools even when recursive.
+ */
+function canonicalSchemaKey(
+  value: unknown,
+  root: JSONSchema7,
+  refStack: Map<string, number> = new Map(),
+  objStack: Set<object> = new Set()
+): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (objStack.has(value)) {
+    return '{"$cycle":true}';
+  }
+  objStack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((v) => canonicalSchemaKey(v, root, refStack, objStack)).join(",")}]`;
+    }
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.$ref === "string") {
+      const ref = rec.$ref;
+      const existingIdx = refStack.get(ref);
+      if (existingIdx !== undefined) {
+        return `{"$self":${existingIdx}}`;
+      }
+      const resolved = resolveRef(ref, root);
+      if (resolved !== null) {
+        refStack.set(ref, refStack.size);
+        try {
+          const targetKey = canonicalSchemaKey(
+            resolved,
+            root,
+            refStack,
+            objStack
+          );
+          const nullable = rec.nullable === true ? ',"nullable":true' : "";
+          return `{"$refTarget":${targetKey}${nullable}}`;
+        } finally {
+          refStack.delete(ref);
+        }
+      }
+    }
+    const entries = Object.keys(rec)
+      .sort()
+      .map(
+        (k) =>
+          `${JSON.stringify(k)}:${canonicalSchemaKey(rec[k], root, refStack, objStack)}`
+      );
+    return `{${entries.join(",")}}`;
+  } finally {
+    objStack.delete(value);
+  }
 }
 
 /**
@@ -233,8 +368,12 @@ export function jsonSchemaToTypeString(
   // Depth guard
   if (ctx.depth >= ctx.maxDepth) return "unknown";
 
-  // Circular reference guard
-  if (ctx.seen.has(schema)) return "unknown";
+  // Circular reference guard (return existing alias when available for valid recursive TS)
+  if (ctx.seen.has(schema)) {
+    const existingAlias = ctx.refAliases?.byObject.get(schema);
+    if (existingAlias) return existingAlias;
+    return "unknown";
+  }
 
   ctx.seen.add(schema);
   const nextCtx: ConversionContext = {
@@ -246,7 +385,54 @@ export function jsonSchemaToTypeString(
     // Handle $ref
     if (schema.$ref) {
       const resolved = resolveRef(schema.$ref, ctx.root);
-      if (!resolved) return "unknown";
+      if (resolved === null) return "unknown";
+      if (typeof resolved === "boolean") {
+        return applyNullable(resolved ? "unknown" : "never", schema);
+      }
+      const collector = ctx.refAliases;
+      if (collector) {
+        const existingByObj = collector.byObject.get(resolved);
+        if (existingByObj) {
+          return applyNullable(existingByObj, schema);
+        }
+        if (collector.hoistAll) {
+          const sig = canonicalSchemaKey(resolved, ctx.root);
+          const existingBySig = collector.bySignature.get(sig);
+          if (existingBySig) {
+            collector.byObject.set(resolved, existingBySig);
+            return applyNullable(existingBySig, schema);
+          }
+          const alias = allocateRefTypeName(schema.$ref, collector);
+          collector.byObject.set(resolved, alias);
+          collector.bySignature.set(sig, alias);
+          const aliasCtx: ConversionContext = {
+            root: ctx.root,
+            depth: 0,
+            seen: new Set(),
+            maxDepth: ctx.maxDepth,
+            refAliases: collector
+          };
+          const body = jsonSchemaToTypeString(resolved, "", aliasCtx);
+          collector.declarations.push(`type ${alias} = ${body}`);
+          return applyNullable(alias, schema);
+        }
+        // Single-schema mode: inline non-recursive refs, hoist recursive targets.
+        if (ctx.seen.has(resolved)) {
+          const alias = allocateRefTypeName(schema.$ref, collector);
+          collector.byObject.set(resolved, alias);
+          collector.recursiveTargets.add(resolved);
+          return applyNullable(alias, schema);
+        }
+        const resolvedBody = jsonSchemaToTypeString(resolved, indent, nextCtx);
+        if (collector.recursiveTargets.has(resolved)) {
+          const alias = collector.byObject.get(resolved);
+          if (alias) {
+            collector.declarations.push(`type ${alias} = ${resolvedBody}`);
+            return applyNullable(alias, schema);
+          }
+        }
+        return applyNullable(resolvedBody, schema);
+      }
       return applyNullable(
         jsonSchemaToTypeString(resolved, indent, nextCtx),
         schema
@@ -338,35 +524,19 @@ export function jsonSchemaToType(
   schema: JSONSchema7,
   typeName: string
 ): string {
+  const collector = createRefAliasCollector(false, [typeName]);
+  collector.byObject.set(schema, typeName);
   const ctx: ConversionContext = {
     root: schema,
     depth: 0,
     seen: new Set(),
-    maxDepth: 20
+    maxDepth: 20,
+    refAliases: collector
   };
   const typeBody = jsonSchemaToTypeString(schema, "", ctx);
-  return `type ${typeName} = ${typeBody}`;
-}
-
-/**
- * Extract field descriptions from a JSON Schema's properties.
- */
-function extractJsonSchemaDescriptions(
-  schema: JSONSchema7
-): Record<string, string> {
-  const descriptions: Record<string, string> = {};
-  if (schema.properties) {
-    for (const [fieldName, propSchema] of Object.entries(schema.properties)) {
-      if (
-        propSchema &&
-        typeof propSchema === "object" &&
-        propSchema.description
-      ) {
-        descriptions[fieldName] = propSchema.description;
-      }
-    }
-  }
-  return descriptions;
+  const decl = `type ${typeName} = ${typeBody}`;
+  if (collector.declarations.length === 0) return decl;
+  return [...collector.declarations, decl].join("\n");
 }
 
 /**
@@ -397,45 +567,53 @@ export function generateTypesFromJsonSchema(
   let availableTools = "";
   let availableTypes = "";
 
-  for (const [toolName, tool] of Object.entries(tools)) {
+  const toolEntries = Object.entries(tools);
+  const reservedToolTypes: string[] = [];
+  for (const [toolName] of toolEntries) {
+    const typeName = toPascalCase(sanitizeToolName(toolName));
+    reservedToolTypes.push(`${typeName}Input`, `${typeName}Output`);
+  }
+  const refAliases = createRefAliasCollector(true, reservedToolTypes);
+
+  for (const [toolName, tool] of toolEntries) {
     const safeName = sanitizeToolName(toolName);
     const typeName = toPascalCase(safeName);
 
     try {
-      const inputType = jsonSchemaToType(tool.inputSchema, `${typeName}Input`);
+      const inputTypeName = `${typeName}Input`;
+      const outputTypeName = `${typeName}Output`;
 
-      const outputType = tool.outputSchema
-        ? jsonSchemaToType(tool.outputSchema, `${typeName}Output`)
-        : `type ${typeName}Output = unknown`;
+      refAliases.byObject.set(tool.inputSchema, inputTypeName);
+      const inputBody = jsonSchemaToTypeString(tool.inputSchema, "", {
+        root: tool.inputSchema,
+        depth: 0,
+        seen: new Set(),
+        maxDepth: 20,
+        refAliases
+      });
+      const inputType = `type ${inputTypeName} = ${inputBody}`;
+
+      let outputType = `type ${outputTypeName} = unknown`;
+      if (tool.outputSchema) {
+        refAliases.byObject.set(tool.outputSchema, outputTypeName);
+        const outputBody = jsonSchemaToTypeString(tool.outputSchema, "", {
+          root: tool.outputSchema,
+          depth: 0,
+          seen: new Set(),
+          maxDepth: 20,
+          refAliases
+        });
+        outputType = `type ${outputTypeName} = ${outputBody}`;
+      }
 
       availableTypes += `\n${inputType.trim()}`;
       availableTypes += `\n${outputType.trim()}`;
 
-      const paramLines = (() => {
-        try {
-          const paramDescs = extractJsonSchemaDescriptions(tool.inputSchema);
-          return Object.entries(paramDescs).map(
-            ([fieldName, desc]) => `@param input.${fieldName} - ${desc}`
-          );
-        } catch {
-          return [];
-        }
-      })();
-      const jsdocLines: string[] = [];
-      if (tool.description?.trim()) {
-        jsdocLines.push(
-          escapeJsDoc(tool.description.trim().replace(/\r?\n/g, " "))
-        );
-      } else {
-        jsdocLines.push(escapeJsDoc(toolName));
-      }
-      for (const pd of paramLines) {
-        jsdocLines.push(escapeJsDoc(pd.replace(/\r?\n/g, " ")));
-      }
-
-      const jsdocBody = jsdocLines.map((l) => `\t * ${l}`).join("\n");
-      availableTools += `\n\t/**\n${jsdocBody}\n\t */`;
-      availableTools += `\n\t${safeName}: (input: ${typeName}Input) => Promise<${typeName}Output>;`;
+      const jsdocText = tool.description?.trim()
+        ? escapeJsDoc(tool.description.trim().replace(/\r?\n/g, " "))
+        : escapeJsDoc(toolName);
+      availableTools += `\n\t/**\n\t * ${jsdocText}\n\t */`;
+      availableTools += `\n\t${safeName}: (input: ${inputTypeName}) => Promise<${outputTypeName}>;`;
       availableTools += "\n";
     } catch {
       availableTypes += `\ntype ${typeName}Input = unknown`;
@@ -447,10 +625,14 @@ export function generateTypesFromJsonSchema(
     }
   }
 
+  const sharedRefTypes =
+    refAliases.declarations.length > 0
+      ? refAliases.declarations.join("\n")
+      : "";
   availableTools = `\ndeclare const codemode: {${availableTools}}`;
 
   return `
-${availableTypes}
+${sharedRefTypes}${availableTypes}
 ${availableTools}
   `.trim();
 }
