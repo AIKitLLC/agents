@@ -148,6 +148,8 @@ export type JobDriverOptions = {
   readonly armFallback: (time: number) => Promise<void>;
   /** Recompute the physical alarm from queue state. */
   readonly rearm: (deferral?: JobDeferral) => Promise<void>;
+  /** Whether lifecycle startup has already completed (warm alarm wake). */
+  readonly isStarted?: () => boolean;
   /** Whether this pass is a facet's drive called by its root. */
   readonly drivenByRoot: () => boolean;
   /**
@@ -282,9 +284,27 @@ export class JobDriver {
    * flag back at its default; there is no cross-isolate state to reset.
    */
   #strikeRecordedThisIsolate = false;
+  /** Exact timestamp of the drive fallback alarm written by the active pass. */
+  #lastFallbackTime: number | undefined;
 
   constructor(options: JobDriverOptions) {
     this.#options = options;
+  }
+
+  /**
+   * Whether `time` is the exact drive fallback alarm written by this driver's
+   * active pass, allowing `#rearm()` to skip a millisecond-skew rewrite.
+   */
+  isFallbackAlarm(time: number | null): boolean {
+    return time !== null && this.#lastFallbackTime === time;
+  }
+
+  /**
+   * Whether `runAlarm()` is actively executing startup, due jobs, or host
+   * `onAlarm()`, before its final end-of-pass `rearm()` runs.
+   */
+  isRunningAlarm(): boolean {
+    return this.#alarmsInFlight > 0;
   }
 
   /**
@@ -312,9 +332,14 @@ export class JobDriver {
     let clean = false;
     let deferred: DeferredDrive | undefined;
     this.#claimedThisPass = 0;
+    this.#lastFallbackTime = undefined;
     try {
       try {
-        await this.armStartupFallback();
+        // Warm wakes already completed startup: skipping the +30s startup
+        // fallback avoids a redundant setAlarm right before #driveDueJobs().
+        if (!this.#options.isStarted?.()) {
+          await this.armStartupFallback();
+        }
         await initialize();
         deferred = await this.#driveDueJobs();
         await this.#alarmScope.run({ executing: undefined }, runHostAlarm);
@@ -353,7 +378,11 @@ export class JobDriver {
       this.#alarmsInFlight--;
       if (clean) await this.#clearMemoryLimitStrikesWhenQuiescent();
     }
-    await this.#options.rearm(this.currentDeferral());
+    try {
+      await this.#options.rearm(this.currentDeferral());
+    } finally {
+      this.#lastFallbackTime = undefined;
+    }
     // A job deferred on a transient platform failure still fails the alarm,
     // so the failure is visible to the platform. The alarm re-armed above
     // wins over the platform's own retry, so this never spends its
@@ -550,7 +579,9 @@ export class JobDriver {
     // error) still wakes this object to resume. The normal re-arm at the end
     // of the alarm phase overwrites it.
     if (!this.#options.disabled()) {
-      await this.#options.armFallback(nowMs + DRIVE_FALLBACK_DELAY_MS);
+      const fallbackTime = nowMs + DRIVE_FALLBACK_DELAY_MS;
+      this.#lastFallbackTime = fallbackTime;
+      await this.#options.armFallback(fallbackTime);
     }
 
     for (const stale of due) {

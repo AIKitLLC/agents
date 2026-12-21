@@ -491,4 +491,57 @@ describe("facet wake", () => {
       ]);
     });
   });
+
+  it("coalesces 6 staggered concurrent facet wakes onto the same root tick", async () => {
+    const agent = await root();
+    const base = Date.now() + 10_000;
+    for (let i = 0; i < 6; i++) {
+      await agent.reportFacetWake(
+        `FacetWakeRoot:coalesce/FacetWakeMiddle:m-${i}`,
+        base + i * 40,
+        100 + i
+      );
+    }
+
+    const wakes = (await agent.rootJobs()).filter((job) =>
+      job.id.startsWith("facet:FacetWakeRoot:coalesce/")
+    );
+    expect(wakes).toHaveLength(6);
+    const distinctTimes = new Set(wakes.map((job) => job.time));
+    expect(distinctTimes.size).toBe(1);
+    expect([...distinctTimes][0]).toBe(base);
+  });
+
+  it("does not delay urgent facet wakes or shorten crash back-off when coalescing", async () => {
+    const agent = await root();
+    const future = Date.now() + 10_000;
+    await agent.reportFacetWake(
+      "FacetWakeRoot:urgent/FacetWakeMiddle:future",
+      future,
+      100
+    );
+
+    // An urgent wake (short lead time) stays at its requested time.
+    const urgentAt = Date.now() + 1_500;
+    await agent.reportFacetWake(
+      "FacetWakeRoot:urgent/FacetWakeMiddle:now",
+      urgentAt,
+      101
+    );
+    const urgentWake = (await agent.rootJobs()).find(
+      (job) => job.id === "facet:FacetWakeRoot:urgent/FacetWakeMiddle:now"
+    );
+    expect(urgentWake?.time).toBe(urgentAt);
+
+    // A facet with 3 unreported drives keeps its crash back-off even when a
+    // sibling wake sits earlier inside the coalescing window.
+    const backedOffKey = "FacetWakeRoot:urgent/FacetWakeMiddle:backed-off";
+    await agent.markUnreportedDrives(backedOffKey, 3);
+    const beforeBackoff = Date.now();
+    await agent.reportFacetWake(backedOffKey, beforeBackoff + 15_000, 102);
+    const backedOffWake = (await agent.rootJobs()).find(
+      (job) => job.id === `facet:${backedOffKey}`
+    );
+    expect(backedOffWake?.time).toBeGreaterThanOrEqual(beforeBackoff + 25_000);
+  });
 });

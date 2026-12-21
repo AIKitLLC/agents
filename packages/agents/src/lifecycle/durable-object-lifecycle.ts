@@ -88,6 +88,19 @@ const FACET_DRIVE_RECHECK_MS = 30_000;
 const FACET_DRIVE_UNREPORTED_LIMIT = 3;
 /** Longest back-off between drives of a path that keeps ending unreported. */
 const FACET_DRIVE_MAX_BACKOFF_MS = 60 * 60_000;
+/**
+ * Coalescing window for future `cf:facet-wake` deadlines on the root Durable
+ * Object: sibling wakes within this window share the earliest eligible tick
+ * so N concurrent sub-agent facets stay within the platform's 10/min alarm budget.
+ */
+const FACET_WAKE_COALESCE_MS = 10_000;
+/** Minimum lead time required before a facet wake may be coalesced onto a sibling. */
+const FACET_WAKE_COALESCE_MIN_DELAY_MS = 5_000;
+/**
+ * Small clock-advance skew ignored in `#rearm()` when `current` is the exact
+ * drive fallback alarm just written by `JobDriver.#driveDueJobs()`.
+ */
+const FALLBACK_REARM_SKEW_MS = 1_000;
 
 type FacetDriveCount = { readonly count: number; readonly at: number };
 
@@ -489,6 +502,7 @@ export class Lifecycle<
       emit: (type, payload) =>
         this.#emitCapabilityEvent({ source: "lifecycle", type, payload }),
       rearm: (deferral) => this.#rearm(deferral),
+      isStarted: () => this.isStarted(),
       drivenByRoot: () => this.#drivingFromRoot,
       commitAttempt: async (jobId, live) => {
         if (!this.#drivingFromRoot) {
@@ -898,16 +912,53 @@ export class Lifecycle<
     const notBefore = facetDriveNotBefore(
       this.#ctx.storage.kv.get<FacetDriveCount>(facetDriveKey(address.key))
     );
+    const effectiveTime = Math.max(time, notBefore);
+    const coalescedTime = this.#coalesceFacetWakeTime(
+      id,
+      effectiveTime,
+      notBefore
+    );
     await jobs.push({
       id,
       fn: "wake",
-      time: Math.max(time, notBefore),
+      time: coalescedTime,
       payload: {
         key: address.key,
         data: address.data,
         stamp
       } satisfies FacetWakePayload
     });
+  }
+
+  /**
+   * Align a future facet wake with the earliest sibling `cf:facet-wake` job
+   * already scheduled within the coalescing window, while never pulling a wake
+   * before its crash back-off or delaying urgent/short-interval deadlines.
+   */
+  #coalesceFacetWakeTime(
+    jobId: string,
+    effectiveTime: number,
+    notBefore: number
+  ): number {
+    const now = Date.now();
+    if (effectiveTime <= now + FACET_WAKE_COALESCE_MIN_DELAY_MS) {
+      return effectiveTime;
+    }
+    const lowerBound = Math.max(
+      now + FACET_WAKE_COALESCE_MIN_DELAY_MS,
+      notBefore,
+      effectiveTime - FACET_WAKE_COALESCE_MS
+    );
+    if (lowerBound >= effectiveTime) return effectiveTime;
+    const prefix = `${FACET_WAKE}:`;
+    return (
+      this.#jobQueue.earliestOwnerPrefixTime(
+        prefix,
+        jobId,
+        lowerBound,
+        effectiveTime
+      ) ?? effectiveTime
+    );
   }
 
   /**
@@ -1494,6 +1545,8 @@ export class Lifecycle<
       return;
     }
 
+    if (this.#jobDriver.isRunningAlarm()) return;
+
     await this.#serializeAlarmWrite(async () => {
       if (this.#alarmsDisabled) return;
       const alarm = this.#wakeTime(deferral);
@@ -1502,7 +1555,15 @@ export class Lifecycle<
       const current = await this.#ctx.storage.getAlarm();
       if (alarm === null) {
         if (current !== null) await this.#ctx.storage.deleteAlarm();
-      } else if (current !== alarm) {
+      } else if (
+        current !== alarm &&
+        !(
+          this.#jobDriver.isFallbackAlarm(current) &&
+          current !== null &&
+          alarm > current &&
+          alarm - current <= FALLBACK_REARM_SKEW_MS
+        )
+      ) {
         await this.#ctx.storage.setAlarm(alarm);
       }
     });
