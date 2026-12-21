@@ -1,0 +1,65 @@
+name: Publish AIKit Custom Packages (GitHub Packages)
+
+on:
+  push:
+    branches:
+      - aikit-release
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-aikit-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: ${{ github.repository == 'AIKitLLC/agents' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@aikitllc'
+      - name: Install dependencies (agents & codemode)
+        run: pnpm install --filter agents... --filter @cloudflare/codemode...
+      - name: Build @cloudflare/codemode and agents
+        run: |
+          pnpm --filter @cloudflare/codemode build
+          pnpm --filter agents build
+      - name: Publish @aikitllc/codemode and @aikitllc/agents to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/gh-pkg/codemode /tmp/gh-pkg/agents
+          cp -r packages/codemode/dist packages/codemode/docs packages/codemode/README.md packages/codemode/package.json /tmp/gh-pkg/codemode/
+          cp -r packages/agents/dist packages/agents/docs packages/agents/README.md packages/agents/package.json /tmp/gh-pkg/agents/
+          node - <<'JS'
+          const fs = require('node:fs');
+          for (const [dir, newName] of [
+            ['/tmp/gh-pkg/codemode', '@aikitllc/codemode'],
+            ['/tmp/gh-pkg/agents', '@aikitllc/agents'],
+          ]) {
+            const p = `${dir}/package.json`;
+            const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            pkg.name = newName;
+            pkg.repository = { type: 'git', url: 'git+https://github.com/AIKitLLC/agents.git' };
+            pkg.publishConfig = { registry: 'https://npm.pkg.github.com' };
+            delete pkg.scripts;
+            delete pkg.devDependencies;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
+            console.log(`Prepared ${newName}@${pkg.version}`);
+          }
+          JS
+          for dir in /tmp/gh-pkg/codemode /tmp/gh-pkg/agents; do
+            (cd "$dir" && npm publish --registry=https://npm.pkg.github.com) || echo "::warning::Publish skipped or version already exists for $dir"
+          done
