@@ -30,7 +30,7 @@ jobs:
           registry-url: 'https://npm.pkg.github.com'
           scope: '@aikitllc'
       - name: Install dependencies (agents & codemode)
-        run: pnpm install --filter agents... --filter @cloudflare/codemode...
+        run: pnpm install --no-frozen-lockfile --filter agents... --filter @cloudflare/codemode...
       - name: Build @cloudflare/codemode and agents
         run: |
           pnpm --filter @cloudflare/codemode build
