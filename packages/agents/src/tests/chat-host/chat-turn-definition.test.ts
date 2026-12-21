@@ -11,6 +11,7 @@ import {
   heldTrustIn,
   chatTurnStreamId,
   giveUpSealedTurn,
+  liveTurnsOf,
   tellEnd,
   runningChatTurn
 } from "../../chat/chat-host";
@@ -194,6 +195,224 @@ describe("chatTurnDefinition", () => {
       expect(JSON.stringify(history[1].parts)).toContain(
         "one two three four five"
       );
+    });
+  });
+
+  it("builds a reply without copying it once per delta even when every delta carries distinct providerMetadata", async () => {
+    const copies = async (deltas: number) => {
+      const stub = env.ChatTurnHostObject.getByName(crypto.randomUUID());
+      return runInDurableObject(stub, async (instance: ChatTurnHostObject) => {
+        await instance.lifecycle.start();
+        await instance.sessions.session("s1").appendMessage({
+          id: "u1",
+          role: "user",
+          parts: [{ type: "text", text: "Hi" }]
+        } as never);
+        instance.reply = [
+          { type: "start", messageId: "a1" },
+          { type: "text-start", id: "t1" },
+          ...Array.from(
+            { length: deltas },
+            (_unused, i) =>
+              ({
+                type: "text-delta" as const,
+                id: "t1",
+                delta: `w${i} `,
+                providerMetadata: { test: { seq: i } }
+              }) as UIMessageChunk
+          ),
+          { type: "text-end", id: "t1" },
+          { type: "finish" }
+        ];
+        const clone = globalThis.structuredClone;
+        let count = 0;
+        globalThis.structuredClone = ((value: unknown, options?: never) => {
+          count++;
+          return clone(value, options);
+        }) as typeof structuredClone;
+        try {
+          await runTurn(instance, {
+            trigger: "submit-message",
+            questionId: "u1"
+          });
+        } finally {
+          globalThis.structuredClone = clone;
+        }
+        const history = await instance.sessions.session("s1").getHistory();
+        const textPart = (
+          history[1].parts as Array<{
+            type: string;
+            text?: string;
+            providerMetadata?: { test?: { seq?: number } };
+          }>
+        ).find((part) => part.type === "text");
+        expect(textPart?.text).toBe(
+          Array.from({ length: deltas }, (_unused, i) => `w${i} `).join("")
+        );
+        expect(textPart?.providerMetadata).toEqual({
+          test: { seq: deltas - 1 }
+        });
+        return count;
+      });
+    };
+    const few = await copies(4);
+    const many = await copies(400);
+    expect(many).toBe(few);
+  });
+
+  it("resets per-attempt seen state across an overflow retry", async () => {
+    const stub = env.ChatTurnHostObject.getByName(crypto.randomUUID());
+    await runInDurableObject(stub, async (instance: ChatTurnHostObject) => {
+      await instance.lifecycle.start();
+      await instance.sessions.session("s1").appendMessage({
+        id: "u1",
+        role: "user",
+        parts: [{ type: "text", text: "Hi" }]
+      } as never);
+      let calls = 0;
+      let retryReplyId: string | undefined;
+      let retryWaiting: string[] | undefined;
+      let retrySnapshotText: string | undefined;
+      const result = await chatTurnDefinition(instance.deps, {
+        respond: async () => {
+          calls++;
+          if (calls === 1) {
+            return new ReadableStream<UIMessageChunk>({
+              start(controller) {
+                controller.enqueue({
+                  type: "start",
+                  messageId: "a-overflow-1"
+                });
+                controller.enqueue({
+                  type: "tool-input-start",
+                  toolCallId: "c-stale",
+                  toolName: "search"
+                });
+                controller.enqueue({
+                  type: "tool-input-available",
+                  toolCallId: "c-stale",
+                  toolName: "search",
+                  input: { q: "stale" }
+                });
+                controller.enqueue({ type: "text-start", id: "t1" });
+                controller.enqueue({
+                  type: "text-delta",
+                  id: "t1",
+                  delta: "stale-attempt "
+                });
+                controller.error(new Error("context too long"));
+              }
+            });
+          }
+          return (async function* (): AsyncGenerator<UIMessageChunk> {
+            yield { type: "start", messageId: "a-retry-2" };
+            yield { type: "text-start", id: "t2" };
+            yield { type: "text-delta", id: "t2", delta: "fresh-" };
+            yield { type: "text-delta", id: "t2", delta: "reply" };
+            // Wait a macrotask so the chained ReadableStreams deliver the
+            // deltas to TransformStream before inspecting the live handle.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            const live = liveTurnsOf(instance.streams).get("s1");
+            retryReplyId = live?.replyId();
+            retryWaiting = live?.waitingCalls();
+            const snap = await live?.snapshot();
+            retrySnapshotText = JSON.stringify(snap ?? {});
+            throw new Error("terminal failure");
+          })();
+        },
+        hooks: {
+          classifyError: (error) =>
+            error instanceof Error && error.message === "context too long"
+              ? "overflow"
+              : "terminal",
+          onContextOverflow: async () => true
+        }
+      })(
+        { trigger: "submit-message", questionId: "u1" },
+        laterAttempt("run-overflow-reset", 1)
+      );
+      expect(result).toMatchObject({
+        status: "error",
+        messageId: "a-retry-2"
+      });
+      expect(retryReplyId).toBe("a-retry-2");
+      expect(retryWaiting).toEqual([]);
+      expect(retrySnapshotText).toContain("fresh-reply");
+      expect(retrySnapshotText).not.toContain("stale-attempt");
+      const history = await instance.sessions.session("s1").getHistory();
+      const stored = history.find((m) => m.id === "a-retry-2");
+      expect(JSON.stringify(stored)).toContain("fresh-reply");
+      expect(JSON.stringify(stored)).not.toContain("stale-attempt");
+      expect(JSON.stringify(stored)).not.toContain("c-stale");
+    });
+  });
+
+  it("keeps live snapshot and cut-off partial text while a coalesced delta run is still active", async () => {
+    const stub = env.ChatTurnHostObject.getByName(crypto.randomUUID());
+    await runInDurableObject(stub, async (instance: ChatTurnHostObject) => {
+      await instance.lifecycle.start();
+      await instance.sessions.session("s1").appendMessage({
+        id: "u1",
+        role: "user",
+        parts: [{ type: "text", text: "Hi" }]
+      } as never);
+      const stop = new AbortController();
+      let liveSnapshotText: string | undefined;
+      const result = await chatTurnDefinition(instance.deps, {
+        respond: async () =>
+          (async function* (): AsyncGenerator<UIMessageChunk> {
+            yield { type: "start", messageId: "a-active" };
+            yield { type: "text-start", id: "t1" };
+            for (let i = 0; i < 10; i++) {
+              yield {
+                type: "text-delta",
+                id: "t1",
+                delta: `p${i}-`,
+                providerMetadata: { test: { seq: i } }
+              } as UIMessageChunk;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            const live = liveTurnsOf(instance.streams).get("s1");
+            const snap = await live?.snapshot();
+            liveSnapshotText = (
+              snap?.parts.find((p) => p.type === "text") as
+                | { text?: string }
+                | undefined
+            )?.text;
+            for (let i = 10; i < 15; i++) {
+              yield {
+                type: "text-delta",
+                id: "t1",
+                delta: `p${i}-`,
+                providerMetadata: { test: { seq: i } }
+              } as UIMessageChunk;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            stop.abort(new Error("user stopped"));
+          })()
+      })(
+        { trigger: "submit-message", questionId: "u1" },
+        laterAttempt("run-active-delta", 1, stop.signal)
+      );
+      expect(result).toMatchObject({
+        status: "aborted",
+        messageId: "a-active"
+      });
+      expect(liveSnapshotText).toBe(
+        Array.from({ length: 10 }, (_unused, i) => `p${i}-`).join("")
+      );
+      const history = await instance.sessions.session("s1").getHistory();
+      const textPart = (
+        history[1].parts as Array<{
+          type: string;
+          text?: string;
+          providerMetadata?: { test?: { seq?: number } };
+        }>
+      ).find((part) => part.type === "text");
+      expect(textPart?.text).toBe(
+        Array.from({ length: 15 }, (_unused, i) => `p${i}-`).join("")
+      );
+      expect(textPart?.providerMetadata).toEqual({ test: { seq: 14 } });
     });
   });
 

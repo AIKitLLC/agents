@@ -1,5 +1,51 @@
 import type { UIMessageChunk } from "ai";
 
+type DeltaRun = {
+  type: "text-delta" | "reasoning-delta" | "tool-input-delta";
+  idKey: "id" | "toolCallId";
+  id: string;
+  /** The field that holds the delta's text. */
+  textKey: "delta" | "inputTextDelta";
+  deltas: string[];
+  /**
+   * The last non-nullish `providerMetadata` seen in the run.
+   * Matches the AI SDK reader's `chunk.providerMetadata ?? part.providerMetadata`.
+   */
+  providerMetadata?: unknown;
+  hasProviderMetadata: boolean;
+};
+
+function hasOnlyKnownDeltaKeys(
+  chunk: Record<string, unknown>,
+  idKey: "id" | "toolCallId",
+  textKey: "delta" | "inputTextDelta"
+): boolean {
+  for (const key in chunk) {
+    if (!Object.hasOwn(chunk, key)) continue;
+    if (
+      key !== "type" &&
+      key !== idKey &&
+      key !== textKey &&
+      key !== "providerMetadata"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function materializeRun(run: DeltaRun): UIMessageChunk {
+  const joined: Record<string, unknown> = {
+    type: run.type,
+    [run.idKey]: run.id,
+    [run.textKey]: run.deltas.join("")
+  };
+  if (run.hasProviderMetadata) {
+    joined.providerMetadata = run.providerMetadata;
+  }
+  return joined as UIMessageChunk;
+}
+
 /**
  * Join each run of one part's text, reasoning or tool input deltas into one delta.
  *
@@ -7,74 +53,77 @@ import type { UIMessageChunk } from "ai";
  * chunk it reads, so a reply fed to it a delta at a time costs the square
  * of its size. A caller that keeps only the last snapshot feeds it the
  * chunks through this: the message built is the same. A run is deltas of
- * one part and kind that carry the same fields beside their text (none,
- * or the same provider metadata, as a provider that marks every delta
- * sends); it ends at any other chunk and at a delta whose fields differ.
+ * one part and kind carrying only the standard delta fields (`type`,
+ * `id`/`toolCallId`, `delta`/`inputTextDelta`, and optional
+ * `providerMetadata`, where the last non-nullish value wins as in
+ * `readUIMessageStream`); it ends at any other chunk, part, kind, or delta
+ * carrying an unrecognized extra field.
  *
  * @returns `push`, which returns the chunks to pass on for one more chunk
- *   (none while a run goes on), and `end`, the run still held.
+ *   (none while a run goes on), `peek`, the run still held without ending
+ *   it, and `end`, the run still held (clearing it).
  * @internal
  */
 export function deltaJoiner(): {
   push(chunk: UIMessageChunk): UIMessageChunk[];
+  peek(): UIMessageChunk[];
   end(): UIMessageChunk[];
 } {
-  let run:
-    | {
-        /** The field that holds the delta's text. */
-        field: "delta" | "inputTextDelta";
-        deltas: string[];
-        /** What every delta of the run carries beside its text, as JSON. */
-        rest: string;
-        /** The run's last delta: the reader keeps the later fields. */
-        last: UIMessageChunk;
-      }
-    | undefined;
+  let run: DeltaRun | undefined;
+  const peek = (): UIMessageChunk[] => (run ? [materializeRun(run)] : []);
   const end = (): UIMessageChunk[] => {
     if (!run) return [];
-    // The last delta's fields, as the reader would hold them, with the
-    // run's text.
-    const joined = {
-      ...run.last,
-      [run.field]: run.deltas.join("")
-    };
+    const out = [materializeRun(run)];
     run = undefined;
-    return [joined as UIMessageChunk];
+    return out;
   };
   return {
     push(chunk) {
-      const field =
+      const spec =
         chunk.type === "text-delta" || chunk.type === "reasoning-delta"
-          ? "delta"
+          ? ({
+              type: chunk.type,
+              idKey: "id",
+              textKey: "delta"
+            } as const)
           : chunk.type === "tool-input-delta"
-            ? "inputTextDelta"
+            ? ({
+                type: chunk.type,
+                idKey: "toolCallId",
+                textKey: "inputTextDelta"
+              } as const)
             : undefined;
-      if (field) {
-        const { [field]: delta, ...others } = chunk as unknown as Record<
-          string,
-          string
-        >;
-        let rest: string | undefined;
-        try {
-          rest = JSON.stringify(others);
-        } catch {
-          // Not plain data: passed on as it is, below.
-        }
-        if (rest !== undefined) {
-          const before = run && run.rest !== rest ? end() : [];
+      if (spec) {
+        const record = chunk as unknown as Record<string, unknown>;
+        const id = record[spec.idKey];
+        const delta = record[spec.textKey];
+        if (
+          typeof id === "string" &&
+          typeof delta === "string" &&
+          hasOnlyKnownDeltaKeys(record, spec.idKey, spec.textKey)
+        ) {
+          const before =
+            run && (run.type !== spec.type || run.id !== id) ? end() : [];
           run ??= {
-            field,
+            type: spec.type,
+            idKey: spec.idKey,
+            id,
+            textKey: spec.textKey,
             deltas: [],
-            rest,
-            last: chunk
+            hasProviderMetadata: false
           };
           run.deltas.push(delta);
-          run.last = chunk;
+          const providerMetadata = record.providerMetadata;
+          if (providerMetadata != null) {
+            run.providerMetadata = providerMetadata;
+            run.hasProviderMetadata = true;
+          }
           return before;
         }
       }
       return [...end(), chunk];
     },
+    peek,
     end
   };
 }
