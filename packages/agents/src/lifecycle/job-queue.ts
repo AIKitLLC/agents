@@ -807,4 +807,29 @@ export class JobQueue {
 
     return candidate;
   }
+
+  /**
+   * Earliest wake time among sibling jobs whose capability begins with `prefix`,
+   * excluding `excludeId`, inside `[minTime, maxTime]`.
+   */
+  earliestOwnerPrefixTime(
+    prefix: string,
+    excludeId: string,
+    minTime: number,
+    maxTime: number
+  ): number | null {
+    const [row] = this.#sql<{ time: number | null }>(
+      `SELECT MIN(time) AS time FROM cf_agents_jobs
+       WHERE substr(capability, 1, ?) = ?
+         AND id != ?
+         AND time >= ?
+         AND time <= ?`,
+      prefix.length,
+      prefix,
+      excludeId,
+      minTime,
+      maxTime
+    );
+    return row?.time ?? null;
+  }
 }
