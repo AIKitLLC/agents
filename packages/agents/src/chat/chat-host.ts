@@ -2818,6 +2818,7 @@ export function chatTurnDefinition(
       }
       return stored.id;
     };
+    const seen = createSeenChunks();
     const streamOf = (chunks: readonly UIMessageChunk[]) =>
       new ReadableStream<UIMessageChunk>({
         start(controller) {
@@ -4011,7 +4012,9 @@ export function chatTurnDefinition(
       /** The seq of the last chunk this attempt stored. */
       let lastSeq: number | undefined;
       /** Store `chunk`; its seq goes on the frame the tabs get (#1951). */
-      const record = (chunk: UIMessageChunk): number | undefined => {
+      const record = (
+        chunk: UIMessageChunk
+      ): { seq: number | undefined; json: string } => {
         const json = JSON.stringify(chunk);
         const bytes = utf8Length(json);
         // One past what a row of the log holds (a tool's large result: a
@@ -4022,7 +4025,7 @@ export function chatTurnDefinition(
           console.warn(
             `[chat] A ${chunk.type} chunk of ${bytes} bytes is not kept for replay: it is larger than a stored chunk can be.`
           );
-          return undefined;
+          return { seq: undefined, json };
         }
         const seq = sync.appendJson(streamId, json, bytes, CHUNK_BATCH);
         flushWhenQuiet();
@@ -4055,12 +4058,8 @@ export function chatTurnDefinition(
         ) {
           sync.flush(streamId);
         }
-        return seq;
+        return { seq, json };
       };
-      // The compacted chunks this attempt emitted, scoped to this attempt so
-      // an overflow retry starts fresh and raw per-delta objects are not
-      // retained across the turn.
-      const seen = createSeenChunks();
       const liveKey = sessionId;
       const live = liveTurnsOf(deps.streams);
       const answered: Array<() => void> = [];
@@ -4139,12 +4138,12 @@ export function chatTurnDefinition(
               // chunk hook.
               inject: (chunk) => {
                 const next = host.hooks?.transformChunk?.(chunk) ?? chunk;
-                record(next);
+                const { json } = record(next);
                 // An answer the tab gave is durable before it is acted on.
                 sync.flush(streamId);
                 const emitted = seen.push(next);
                 send({
-                  body: JSON.stringify(next),
+                  body: json,
                   done: false,
                   ...(continuing && { continuation: true })
                 });
@@ -4186,7 +4185,7 @@ export function chatTurnDefinition(
                 inTurn(requestId, step, () =>
                   host.hooks?.transformChunk?.(synthetic)
                 ) ?? synthetic;
-              const startSeq = record(start);
+              const { seq: startSeq } = record(start);
               const emittedStart = seen.push(start);
               // A new reply the model began with no start reaches the tabs as
               // the model sent it (a plain-text reply starts at its text);
@@ -4242,15 +4241,20 @@ export function chatTurnDefinition(
             // piece is written before any is sent, so a reset keeps what
             // the tabs were sent of it.
             const split = !asked && outs.length > 1;
-            const seqs = split ? outs.map(record) : undefined;
+            const recordedChunks = split ? outs.map(record) : undefined;
             if (split) sync.flush(streamId);
             for (const [at, out] of outs.entries()) {
-              const seq = seqs ? seqs[at] : record(out);
+              const { seq, json } = recordedChunks
+                ? recordedChunks[at]
+                : record(out);
               const emitted = seen.push(out);
               checkAnswered();
               // A continuation's chunks name the message they go into (D70).
               send({
-                body: JSON.stringify(forTabs(out)),
+                body:
+                  continuing && out.type === "start"
+                    ? JSON.stringify(forTabs(out))
+                    : json,
                 done: false,
                 seq,
                 ...(continuing && {
@@ -4402,7 +4406,9 @@ export function chatTurnDefinition(
           (await host.hooks?.onContextOverflow?.(call))
         ) {
           // Room was made: ask the model again, once, with the transcript
-          // as it is now.
+          // as it is now. Flush buffered deltas so attempt 1 and attempt 2
+          // runs stay distinct if they reuse the same part id.
+          seen.flush();
           overflowTried = true;
           const transcript = await history();
           call = {

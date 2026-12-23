@@ -2,4 +2,4 @@
 "agents": patch
 ---
 
-Compact per-attempt streamed chunks incrementally in `chatTurnDefinition()` and `ThinkHarness`, reset per-attempt chunk state across overflow retries, and coalesce delta runs carrying per-delta `providerMetadata` in `deltaJoiner()`.
+Compact streamed chunks incrementally in `chatTurnDefinition()` and `ThinkHarness`, preserve prior streamed parts across overflow retries (flushing buffered deltas between attempts), coalesce interleaved delta runs across varying `providerMetadata` in `deltaJoiner()`, and reuse serialized chunk JSON between `record()` and `send()`.

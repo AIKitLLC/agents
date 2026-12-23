@@ -165,7 +165,7 @@ describe("joinedDeltas", () => {
     ]);
   });
 
-  it("ends a run when the part or the kind of delta changes", async () => {
+  it("coalesces interleaved runs per part and kind, flushing before non-delta chunks", async () => {
     const chunks = [
       { type: "start", messageId: "a1" },
       { type: "reasoning-start", id: "r1" },
@@ -187,9 +187,8 @@ describe("joinedDeltas", () => {
     expect(joined.filter((chunk) => chunk.type.endsWith("-delta"))).toEqual([
       reasoning("r1", "ab"),
       text("t1", "cd"),
-      text("t2", "e"),
-      reasoning("r1", "f"),
-      text("t2", "g")
+      text("t2", "eg"),
+      reasoning("r1", "f")
     ]);
     expect(await built(joined)).toEqual(await built(chunks));
   });
@@ -222,7 +221,7 @@ describe("joinedDeltas", () => {
     expect(await built(joined)).toEqual(await built(chunks));
   });
 
-  it("separates interleaved tool-input-delta runs for different tool calls", async () => {
+  it("coalesces interleaved tool-input-delta runs for concurrent tool calls", async () => {
     const input = (toolCallId: string, inputTextDelta: string) =>
       ({
         type: "tool-input-delta",
@@ -254,26 +253,51 @@ describe("joinedDeltas", () => {
     ] as UIMessageChunk[];
     const joined = joinedDeltas(chunks);
     expect(joined.filter((c) => c.type === "tool-input-delta")).toEqual([
-      input("c1", '{"x":1'),
-      input("c2", '{"y":2}'),
-      input("c1", "}")
+      input("c1", '{"x":1}'),
+      input("c2", '{"y":2}')
     ]);
     expect(await built(joined)).toEqual(await built(chunks));
   });
 
-  it("peeks the active delta run without clearing it", () => {
+  it("handles null providerMetadata and differing key insertion orders without leaking metadata keys", async () => {
+    const chunks = [
+      { type: "start", messageId: "a1" },
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "a", providerMetadata: null },
+      { id: "t1", type: "text-delta", delta: "b", providerMetadata: undefined },
+      { type: "text-end", id: "t1" },
+      { type: "text-start", id: "t2" },
+      text("t2", "c", { providerMetadata: { p: { v: 1 } } }),
+      text("t2", "d", { providerMetadata: null }),
+      { type: "text-end", id: "t2" },
+      { type: "finish" }
+    ] as unknown as UIMessageChunk[];
+    const joined = joinedDeltas(chunks);
+    const deltas = joined.filter((c) => c.type === "text-delta");
+    expect(deltas).toEqual([
+      text("t1", "ab"),
+      text("t2", "cd", { providerMetadata: { p: { v: 1 } } })
+    ]);
+    expect("providerMetadata" in (deltas[0] as object)).toBe(false);
+    expect(await built(joined)).toEqual(await built(chunks));
+  });
+
+  it("peeks active delta runs without clearing them", () => {
     const joiner = deltaJoiner();
     expect(joiner.peek()).toEqual([]);
     expect(joiner.push(text("t1", "one "))).toEqual([]);
-    expect(joiner.peek()).toEqual([text("t1", "one ")]);
+    expect(joiner.push(text("t2", "alt"))).toEqual([]);
+    expect(joiner.peek()).toEqual([text("t1", "one "), text("t2", "alt")]);
     expect(
       joiner.push(text("t1", "two", { providerMetadata: { p: { n: 2 } } }))
     ).toEqual([]);
     expect(joiner.peek()).toEqual([
-      text("t1", "one two", { providerMetadata: { p: { n: 2 } } })
+      text("t1", "one two", { providerMetadata: { p: { n: 2 } } }),
+      text("t2", "alt")
     ]);
     expect(joiner.end()).toEqual([
-      text("t1", "one two", { providerMetadata: { p: { n: 2 } } })
+      text("t1", "one two", { providerMetadata: { p: { n: 2 } } }),
+      text("t2", "alt")
     ]);
     expect(joiner.peek()).toEqual([]);
   });
