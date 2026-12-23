@@ -342,7 +342,6 @@ describe("generateTypesFromJsonSchema", () => {
         "declare const codemode: {",
         "\t/**",
         "\t * Get weather for a city",
-        "\t * @param input.city - City name",
         "\t */",
         "\tgetWeather: (input: GetWeatherInput) => Promise<GetWeatherOutput>;",
         "}"
@@ -535,11 +534,6 @@ describe("generateTypesFromJsonSchema", () => {
         "declare const codemode: {",
         "\t/**",
         "\t * Create a GitHub issue",
-        "\t * @param input.owner - Repository owner",
-        "\t * @param input.repo - Repository name",
-        "\t * @param input.title - Issue title",
-        "\t * @param input.body - Issue body",
-        "\t * @param input.labels - Labels to add",
         "\t */",
         "\tcreate_issue: (input: CreateIssueInput) => Promise<CreateIssueOutput>;",
         "",
@@ -550,5 +544,173 @@ describe("generateTypesFromJsonSchema", () => {
         "}"
       ].join("\n")
     );
+  });
+
+  it("emits shared named type aliases once for repeated and cross-tool $ref targets", () => {
+    const addressDef = {
+      type: "object" as const,
+      description: "Postal mailing address",
+      properties: {
+        street: { type: "string" as const, description: "Street line" },
+        city: { type: "string" as const, description: "City name" },
+        postal_code: { type: "string" as const, description: "Postal code" },
+        country: { type: "string" as const, description: "ISO country code" }
+      },
+      required: ["street", "city", "country"]
+    };
+
+    const result = generateTypesFromJsonSchema({
+      create_order: {
+        description: "Create an order",
+        inputSchema: {
+          type: "object",
+          properties: {
+            billing: { $ref: "#/$defs/address" },
+            shipping: { $ref: "#/$defs/address", nullable: true }
+          },
+          required: ["billing"],
+          $defs: { address: addressDef }
+        } as Record<string, unknown>
+      },
+      update_profile: {
+        description: "Update user profile",
+        inputSchema: {
+          type: "object",
+          properties: {
+            home: { $ref: "#/definitions/address" },
+            work: { $ref: "#/definitions/address" }
+          },
+          definitions: { address: addressDef }
+        }
+      }
+    });
+
+    // Shared Address alias emitted exactly once across both tools and all 4 sites.
+    expect(result.match(/^type Address = \{/gm)).toHaveLength(1);
+    expect(result).toContain("billing: Address;");
+    expect(result).toContain("shipping?: Address | null;");
+    expect(result).toContain("home?: Address;");
+    expect(result).toContain("work?: Address;");
+    expect(result).not.toContain("@param input.");
+  });
+
+  it("preserves recursive $ref types in both generateTypesFromJsonSchema and jsonSchemaToType", () => {
+    const treeSchema = {
+      type: "object" as const,
+      properties: {
+        root: { $ref: "#/$defs/tree-node" }
+      },
+      required: ["root"],
+      $defs: {
+        "tree-node": {
+          type: "object" as const,
+          properties: {
+            label: { type: "string" as const },
+            children: {
+              type: "array" as const,
+              items: { $ref: "#/$defs/tree-node" }
+            }
+          },
+          required: ["label"]
+        }
+      }
+    };
+
+    const generated = generateTypesFromJsonSchema({
+      walk_tree: {
+        description: "Walk a tree",
+        inputSchema: treeSchema as Record<string, unknown>
+      },
+      clone_tree: {
+        description: "Clone a tree",
+        inputSchema: treeSchema as Record<string, unknown>
+      }
+    });
+
+    expect(generated.match(/^type TreeNode = \{/gm)).toHaveLength(1);
+    expect(generated).toContain("children?: Array<TreeNode>;");
+    expect(generated).toContain("root: TreeNode;");
+    expect(generated).not.toContain("Array<unknown>");
+
+    const single = jsonSchemaToType(
+      treeSchema as Record<string, unknown>,
+      "TreeInput"
+    );
+    expect(single).toContain("type TreeNode = {");
+    expect(single).toContain("children?: Array<TreeNode>;");
+    expect(single).not.toContain("Array<unknown>");
+
+    // Root self-reference via "#" references the declared type name directly.
+    const rootSelfRef = generateTypesFromJsonSchema({
+      node: {
+        description: "Recursive node",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            next: { $ref: "#" }
+          },
+          required: ["id"]
+        }
+      }
+    });
+    expect(rootSelfRef).toContain("next?: NodeInput;");
+    expect(rootSelfRef).not.toContain("next?: unknown;");
+  });
+
+  it("avoids name collisions with tool types, distinct $defs, and TS built-in names", () => {
+    const result = generateTypesFromJsonSchema({
+      search: {
+        description: "Search",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nested: { $ref: "#/$defs/SearchInput" },
+            meta: { $ref: "#/$defs/Record" },
+            always: { $ref: "#/$defs/Allow" },
+            blocked: { $ref: "#/$defs/Deny" }
+          },
+          $defs: {
+            SearchInput: {
+              type: "object",
+              properties: { q: { type: "string" } }
+            },
+            Record: {
+              type: "object",
+              properties: { k: { type: "string" } }
+            },
+            Allow: true,
+            Deny: false
+          }
+        } as Record<string, unknown>
+      },
+      other: {
+        description: "Other",
+        inputSchema: {
+          type: "object",
+          properties: {
+            alt: { $ref: "#/$defs/Record" }
+          },
+          $defs: {
+            Record: {
+              type: "object",
+              properties: { v: { type: "number" } }
+            }
+          }
+        } as Record<string, unknown>
+      }
+    });
+
+    expect(result).toContain("type SearchInput2 = {");
+    expect(result).toContain("nested?: SearchInput2;");
+    expect(result).toContain("type Record2 = {");
+    expect(result).toContain("meta?: Record2;");
+    expect(result).toContain("type Record3 = {");
+    expect(result).toContain("alt?: Record3;");
+    // Boolean schemas resolve directly without emitting trivial aliases.
+    expect(result).toContain("always?: unknown;");
+    expect(result).toContain("blocked?: never;");
+    expect(result).not.toContain("type Allow =");
+    expect(result).not.toContain("type Deny =");
   });
 });

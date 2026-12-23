@@ -20,14 +20,11 @@ type GreetOutput = unknown
 declare const codemode: {
 	/**
 	 * Add two numbers
-	 * @param input.a - First number
-	 * @param input.b - Second number
 	 */
 	add: (input: AddInput) => Promise<AddOutput>;
 
 	/**
 	 * Generate a greeting
-	 * @param input.name - Name to greet
 	 */
 	greet: (input: GreetInput) => Promise<GreetOutput>;
 }
