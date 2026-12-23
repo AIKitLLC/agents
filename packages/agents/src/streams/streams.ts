@@ -64,6 +64,23 @@ export const DEFAULT_MAX_CHUNK_BYTES = 1_048_576;
 const MAX_STREAM_ID_LENGTH = 256;
 const READ_BATCH_SIZE = 100;
 const DEFAULT_LIST_LIMIT = 100;
+const MAX_LIVE_QUEUE_CHUNKS = 1_024;
+
+type LiveWakeEvent =
+  | {
+      readonly kind: "chunks";
+      readonly firstSeq: number;
+      readonly jsons: readonly string[];
+    }
+  | { readonly kind: "settled" }
+  | { readonly kind: "deleted" };
+
+type LiveReader = {
+  readonly queue: LiveWakeEvent[];
+  queuedChunks: number;
+  overflow: boolean;
+  wake: (() => void) | null;
+};
 
 const utf8 = new TextEncoder();
 
@@ -261,8 +278,8 @@ export class Streams extends LifecycleCapability {
   readonly #schemaVersionKey: string;
   /** The one-block INSERT, built once from this instance's table. */
   readonly #insertBlock: string;
-  /** Wakeup callbacks for readers tailing a live stream, per stream. */
-  readonly #wakeups = new Map<string, Set<() => void>>();
+  /** Live reader subscriptions for tailing a stream, per stream. */
+  readonly #wakeups = new Map<string, Set<LiveReader>>();
   /**
    * Chunks appended with a batch and not written yet, per stream: their
    * serialized texts, byte total and the seq of the first. Bounded by each
@@ -461,58 +478,104 @@ export class Streams extends LifecycleCapability {
       Math.floor(options.batchSize ?? READ_BATCH_SIZE)
     );
     let next = Math.max(0, options.from ?? 0);
-    let signaledUpToDate = false;
 
     if (this.#state(streamId) === undefined) {
       throw new StreamNotFoundError(streamId);
     }
 
+    // Phase 1: replay persisted chunks from SQLite directly as parsed values
+    // (no stringify -> parse round-trip). Only exit once a synchronous poll
+    // returns zero chunks so a suspension point at `yield` never misses
+    // appends or settlement made while the consumer held a short batch.
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new Error("Read aborted");
+      const batch = this.#readChunkValues(streamId, next, batchSize);
+      if (batch.length === 0) break;
+      next = batch[batch.length - 1].seq + 1;
+      yield batch;
+    }
 
-      const rows = this.#readChunks(streamId, next, batchSize);
-      if (rows.length > 0) {
-        next = rows[rows.length - 1].seq + 1;
-        yield rows.map((row) => ({
-          seq: row.seq,
-          chunk: JSON.parse(row.chunk) as StreamJson
-        }));
-      }
-      if (rows.length === batchSize) continue;
+    // Phase 2: register the live reader BEFORE calling onUpToDate so any
+    // synchronous append/close/delete inside the callback is captured in
+    // reader.queue instead of becoming a lost wakeup.
+    const reader = this.#addLiveReader(streamId);
+    try {
+      options.onUpToDate?.();
 
-      // A short batch means every durable chunk up to this instant has been
-      // yielded — the reader has reached the tail (caught up ≠ ended: a live
-      // stream keeps tailing from here).
-      if (!signaledUpToDate) {
-        signaledUpToDate = true;
-        options.onUpToDate?.();
-        // The callback is application code and can synchronously append to
-        // this same stream — a wake that would fire before any waiter is
-        // registered. Re-poll instead of sleeping so that append is never a
-        // lost wakeup; everything from the next query to waiter
-        // registration is synchronous, so no other append can slip past.
-        continue;
+      // If nothing arrived synchronously during onUpToDate, verify the stream
+      // is still live before sleeping.
+      if (reader.queue.length === 0 && !reader.overflow) {
+        if (this.#state(streamId) !== "streaming") return;
       }
 
-      const state = this.#state(streamId);
-      if (state === undefined) return; // deleted mid-read: nothing further
-      if (state !== "streaming") {
-        // Terminal. Appends happen-before settlement (the append fence
-        // rejects a settled stream), so a poll that returned zero rows in
-        // this same synchronous block proves every durable chunk has been
-        // yielded; a non-empty short batch yielded (a suspension point),
-        // so re-poll to drain the remainder first.
-        if (rows.length === 0) return;
-        continue;
+      for (;;) {
+        if (signal?.aborted) throw signal.reason ?? new Error("Read aborted");
+
+        if (reader.overflow) {
+          reader.overflow = false;
+          reader.queue.length = 0;
+          reader.queuedChunks = 0;
+          for (;;) {
+            if (signal?.aborted)
+              throw signal.reason ?? new Error("Read aborted");
+            const batch = this.#readChunkValues(streamId, next, batchSize);
+            if (batch.length === 0) break;
+            next = batch[batch.length - 1].seq + 1;
+            yield batch;
+          }
+          if (reader.queue.length === 0 && !reader.overflow) {
+            if (this.#state(streamId) !== "streaming") return;
+          }
+          continue;
+        }
+
+        if (reader.queue.length > 0) {
+          const events = reader.queue.splice(0);
+          reader.queuedChunks = 0;
+          const liveBatch: StreamChunk[] = [];
+          let terminal = false;
+          let gap = false;
+
+          for (const event of events) {
+            if (event.kind === "deleted") {
+              terminal = true;
+              break;
+            }
+            if (event.kind === "settled") {
+              terminal = true;
+              break;
+            }
+            const startOffset = next - event.firstSeq;
+            if (startOffset < 0) {
+              // Sequence gap (e.g. dropped buffer after a failed write): fall
+              // back to SQLite replay to resynchronize accurately.
+              gap = true;
+              break;
+            }
+            for (let i = startOffset; i < event.jsons.length; i++) {
+              liveBatch.push({
+                seq: event.firstSeq + i,
+                chunk: JSON.parse(event.jsons[i]) as StreamJson
+              });
+              next = event.firstSeq + i + 1;
+            }
+          }
+
+          if (liveBatch.length > 0) {
+            yield liveBatch;
+          }
+          if (gap) {
+            reader.overflow = true;
+            continue;
+          }
+          if (terminal) return;
+          continue;
+        }
+
+        await this.#waitForReader(reader, signal);
       }
-
-      // The yield above was a suspension point: appends made while the
-      // consumer held the batch woke no waiter, so re-poll before sleeping.
-      if (rows.length > 0) continue;
-
-      // Live tail: wait for the next append or settlement, then re-poll.
-      // Wakeups carry no data, so there is nothing to buffer or dedupe.
-      await this.#waitForWakeup(streamId, signal);
+    } finally {
+      this.#removeLiveReader(streamId, reader);
     }
   }
 
@@ -715,12 +778,12 @@ export class Streams extends LifecycleCapability {
         if (removed > 0) this.#emit("stream:deleted", { streamId });
         // Unchecked deletes can remove a live stream: wake tailing readers
         // so they observe the deletion instead of pending forever.
-        this.#wake(streamId);
+        this.#wake(streamId, { kind: "deleted" });
       },
       deleteMany: (streamIds) => {
         for (const streamId of streamIds) {
           this.#deleteRows(streamId);
-          this.#wake(streamId);
+          this.#wake(streamId, { kind: "deleted" });
         }
       },
       readChunks: (streamId, fromSeq, limit, maxChars) =>
@@ -816,7 +879,7 @@ export class Streams extends LifecycleCapability {
       );
     }
     const seq = this.#writeChunk(streamId, chunkJson, Date.now());
-    this.#wake(streamId);
+    this.#wake(streamId, { kind: "chunks", firstSeq: seq, jsons: [chunkJson] });
     return seq;
   }
 
@@ -990,7 +1053,7 @@ export class Streams extends LifecycleCapability {
       // a comma per chunk; a block has one fewer.
       totals.bytes += buffer.bytes - (block - firstBlock);
     }
-    this.#wake(streamId);
+    this.#wake(streamId, { kind: "chunks", firstSeq, jsons });
   }
 
   #trim(
@@ -1119,11 +1182,50 @@ export class Streams extends LifecycleCapability {
     limit: number,
     maxChars = Number.POSITIVE_INFINITY
   ): StreamChunkRow[] {
-    this.#foldLegacyChunks(streamId);
     const rows: StreamChunkRow[] = [];
     let chars = 0;
+    this.#scanBlocks(streamId, fromSeq, limit, (seq, value, updatedAt) => {
+      if (chars >= maxChars) return false;
+      const chunk = JSON.stringify(value);
+      chars += chunk.length;
+      rows.push({
+        stream_id: streamId,
+        seq,
+        chunk,
+        created_at: updatedAt
+      });
+      return true;
+    });
+    return rows;
+  }
+
+  /**
+   * Parsed form of {@link #readChunks} for `readBatches()`, skipping the
+   * intermediate `JSON.stringify` -> `JSON.parse` round-trip.
+   */
+  #readChunkValues(
+    streamId: string,
+    fromSeq: number,
+    limit: number
+  ): StreamChunk[] {
+    const chunks: StreamChunk[] = [];
+    this.#scanBlocks(streamId, fromSeq, limit, (seq, value) => {
+      chunks.push({ seq, chunk: value });
+      return true;
+    });
+    return chunks;
+  }
+
+  #scanBlocks(
+    streamId: string,
+    fromSeq: number,
+    limit: number,
+    emit: (seq: number, value: StreamJson, updatedAt: number) => boolean
+  ): void {
+    this.#foldLegacyChunks(streamId);
+    let emitted = 0;
     let block = -1;
-    while (rows.length < limit && chars < maxChars) {
+    while (emitted < limit) {
       const next = this.#sql<{
         block: number;
         seq_from: number;
@@ -1142,20 +1244,13 @@ export class Streams extends LifecycleCapability {
       const chunks = JSON.parse(`[${next.body}]`) as StreamJson[];
       for (
         let seq = Math.max(fromSeq, next.seq_from);
-        seq < next.seq_to && rows.length < limit && chars < maxChars;
+        seq < next.seq_to && emitted < limit;
         seq++
       ) {
-        const chunk = JSON.stringify(chunks[seq - next.seq_from]);
-        chars += chunk.length;
-        rows.push({
-          stream_id: streamId,
-          seq,
-          chunk,
-          created_at: next.updated_at
-        });
+        if (!emit(seq, chunks[seq - next.seq_from], next.updated_at)) return;
+        emitted++;
       }
     }
-    return rows;
   }
 
   /** Delete a stream's blocks and row. Returns rows removed from the row table. */
@@ -1215,10 +1310,10 @@ export class Streams extends LifecycleCapability {
     this.#seqFloors.delete(streamId);
     if (!options?.commit && !options?.discard) {
       const settled = this.#settleRow(streamId, state, reason);
-      if (settled) this.#emitSettled(streamId, state, reason);
-      // Idempotent for recovery callers; readers re-poll and observe the
-      // terminal state either way.
-      this.#wake(streamId);
+      if (settled) {
+        this.#emitSettled(streamId, state, reason);
+        this.#wake(streamId, { kind: "settled" });
+      }
       return settled;
     }
     // The cutover: settle, the caller's writes (a session message), and
@@ -1282,8 +1377,12 @@ export class Streams extends LifecycleCapability {
       }
     }
     if (settled) this.#emitSettled(streamId, state, reason);
-    if (deleted) this.#emit("stream:deleted", { streamId });
-    this.#wake(streamId);
+    if (deleted) {
+      this.#emit("stream:deleted", { streamId });
+      this.#wake(streamId, { kind: "deleted" });
+    } else if (settled) {
+      this.#wake(streamId, { kind: "settled" });
+    }
     return settled;
   }
 
@@ -1324,33 +1423,79 @@ export class Streams extends LifecycleCapability {
 
   // ── Live fanout ──────────────────────────────────────────────────────────
 
-  #wake(streamId: string): void {
-    const waiters = this.#wakeups.get(streamId);
-    if (!waiters) return;
-    this.#wakeups.delete(streamId);
-    for (const wake of waiters) wake();
+  #addLiveReader(streamId: string): LiveReader {
+    const reader: LiveReader = {
+      queue: [],
+      queuedChunks: 0,
+      overflow: false,
+      wake: null
+    };
+    let readers = this.#wakeups.get(streamId);
+    if (!readers) {
+      readers = new Set();
+      this.#wakeups.set(streamId, readers);
+    }
+    readers.add(reader);
+    return reader;
   }
 
-  #waitForWakeup(streamId: string, signal?: AbortSignal): Promise<void> {
+  #removeLiveReader(streamId: string, reader: LiveReader): void {
+    reader.wake = null;
+    reader.queue.length = 0;
+    reader.queuedChunks = 0;
+    const readers = this.#wakeups.get(streamId);
+    if (!readers) return;
+    readers.delete(reader);
+    if (readers.size === 0) {
+      this.#wakeups.delete(streamId);
+    }
+  }
+
+  #wake(streamId: string, event: LiveWakeEvent): void {
+    const readers = this.#wakeups.get(streamId);
+    if (!readers) return;
+    for (const reader of readers) {
+      if (event.kind === "chunks") {
+        if (!reader.overflow) {
+          if (
+            reader.queuedChunks + event.jsons.length >
+            MAX_LIVE_QUEUE_CHUNKS
+          ) {
+            reader.overflow = true;
+            reader.queue.length = 0;
+            reader.queuedChunks = 0;
+          } else {
+            reader.queue.push(event);
+            reader.queuedChunks += event.jsons.length;
+          }
+        }
+      } else {
+        reader.queue.push(event);
+      }
+      const wake = reader.wake;
+      if (wake) {
+        reader.wake = null;
+        wake();
+      }
+    }
+  }
+
+  #waitForReader(reader: LiveReader, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
-      const waiters = this.#wakeups.get(streamId) ?? new Set();
-      this.#wakeups.set(streamId, waiters);
       const wake = () => {
         signal?.removeEventListener("abort", onAbort);
         resolve();
       };
       const onAbort = () => {
-        waiters.delete(wake);
-        // The last aborted waiter removes the map entry too, so abandoned
-        // streams do not accumulate empty sets for the isolate's lifetime.
-        if (waiters.size === 0 && this.#wakeups.get(streamId) === waiters) {
-          this.#wakeups.delete(streamId);
+        if (reader.wake === wake) {
+          reader.wake = null;
         }
         // Resolve rather than reject: the read loop re-checks the signal
         // first and throws its reason from generator context.
         resolve();
       };
-      waiters.add(wake);
+      reader.wake = wake;
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
