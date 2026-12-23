@@ -1169,23 +1169,83 @@ export const CHUNK_BATCH = {
   fillBlocks: true
 } as const;
 
-/** The calls asked in `chunks` with no answer after them, in order. */
-function waitingCallsOf(chunks: readonly UIMessageChunk[]): string[] {
+/**
+ * Compact per-attempt record of emitted chunks for live inspection
+ * (`replyId`, `waitingCalls`, `snapshot`), approval re-emission, and
+ * cut-off reconstruction (`keepSoFar`).
+ *
+ * Joins consecutive delta runs incrementally so a turn never retains raw
+ * per-delta chunk objects across a long reply.
+ */
+function createSeenChunks() {
+  const compacted: UIMessageChunk[] = [];
+  const joiner = deltaJoiner();
   const waiting: string[] = [];
-  for (const chunk of chunks) {
-    const id = (chunk as { toolCallId?: unknown }).toolCallId;
-    if (typeof id !== "string") continue;
-    if (chunk.type === "tool-input-available") waiting.push(id);
-    if (
-      chunk.type === "tool-output-available" ||
-      chunk.type === "tool-output-error" ||
-      chunk.type === "tool-output-denied"
-    ) {
-      const at = waiting.indexOf(id);
-      if (at >= 0) waiting.splice(at, 1);
+  const approvalRequests = new Map<unknown, UIMessageChunk>();
+  const toolCallIds = new Set<string>();
+  let sawAny = false;
+  let sawStart = false;
+  let firstReplyId: string | undefined;
+  let sawNonControl = false;
+
+  return {
+    push(chunk: UIMessageChunk): UIMessageChunk[] {
+      sawAny = true;
+      if (!sawStart && chunk.type === "start") {
+        sawStart = true;
+        firstReplyId = (chunk as { messageId?: string }).messageId;
+      }
+      if (!CONTROL_CHUNKS.has(chunk.type)) {
+        sawNonControl = true;
+      }
+      const id = (chunk as { toolCallId?: unknown }).toolCallId;
+      if (typeof id === "string") {
+        toolCallIds.add(id);
+        if (chunk.type === "tool-input-available") waiting.push(id);
+        if (
+          chunk.type === "tool-output-available" ||
+          chunk.type === "tool-output-error" ||
+          chunk.type === "tool-output-denied"
+        ) {
+          const at = waiting.indexOf(id);
+          if (at >= 0) waiting.splice(at, 1);
+        }
+      }
+      if (chunk.type === "tool-approval-request" && !approvalRequests.has(id)) {
+        approvalRequests.set(id, chunk);
+      }
+      const emitted = joiner.push(chunk);
+      if (emitted.length > 0) compacted.push(...emitted);
+      return emitted;
+    },
+    flush(): UIMessageChunk[] {
+      const emitted = joiner.end();
+      if (emitted.length > 0) compacted.push(...emitted);
+      return emitted;
+    },
+    chunks(): UIMessageChunk[] {
+      const tail = joiner.peek();
+      return tail.length > 0 ? [...compacted, ...tail] : [...compacted];
+    },
+    replyId(): string | undefined {
+      return firstReplyId;
+    },
+    waitingCalls(): string[] {
+      return [...waiting];
+    },
+    approvalRequest(toolCallId: unknown): UIMessageChunk | undefined {
+      return approvalRequests.get(toolCallId);
+    },
+    hasToolCallId(toolCallId: string): boolean {
+      return toolCallIds.has(toolCallId);
+    },
+    get hasAny(): boolean {
+      return sawAny;
+    },
+    get allControl(): boolean {
+      return !sawNonControl;
     }
-  }
-  return waiting;
+  };
 }
 
 /** The tool name of a tool part: its `toolName`, or its `tool-<name>` type. */
@@ -2758,9 +2818,6 @@ export function chatTurnDefinition(
       }
       return stored.id;
     };
-    // The chunks this attempt stored, to rebuild what it streamed if it
-    // is stopped.
-    const seen: UIMessageChunk[] = [];
     const streamOf = (chunks: readonly UIMessageChunk[]) =>
       new ReadableStream<UIMessageChunk>({
         start(controller) {
@@ -4000,10 +4057,14 @@ export function chatTurnDefinition(
         }
         return seq;
       };
+      // The compacted chunks this attempt emitted, scoped to this attempt so
+      // an overflow retry starts fresh and raw per-delta objects are not
+      // retained across the turn.
+      const seen = createSeenChunks();
       const liveKey = sessionId;
       const live = liveTurnsOf(deps.streams);
       const answered: Array<() => void> = [];
-      const waitingCalls = () => waitingCallsOf(seen);
+      const waitingCalls = () => seen.waitingCalls();
       const checkAnswered = () => {
         if (answered.length > 0 && waitingCalls().length === 0) {
           for (const fn of answered.splice(0)) fn();
@@ -4053,10 +4114,7 @@ export function chatTurnDefinition(
             // as a chunk, stored and sent like the model's.
             live.set(liveKey, {
               requestId,
-              replyId: () => {
-                const start = seen.find((chunk) => chunk.type === "start");
-                return (start as { messageId?: string } | undefined)?.messageId;
-              },
+              replyId: () => seen.replyId(),
               continues: () =>
                 continuing && {
                   id: continuing.id,
@@ -4067,7 +4125,7 @@ export function chatTurnDefinition(
               waitingCalls,
               snapshot: () =>
                 messageOf(
-                  streamOf(seen),
+                  streamOf(seen.chunks()),
                   partial && {
                     ...partial,
                     parts: structuredClone(continuingBefore)
@@ -4084,18 +4142,19 @@ export function chatTurnDefinition(
                 record(next);
                 // An answer the tab gave is durable before it is acted on.
                 sync.flush(streamId);
-                seen.push(next);
+                const emitted = seen.push(next);
                 send({
                   body: JSON.stringify(next),
                   done: false,
                   ...(continuing && { continuation: true })
                 });
-                controller.enqueue(next);
+                for (const out of emitted) controller.enqueue(out);
                 checkAnswered();
               }
             });
           },
-          flush() {
+          flush(controller) {
+            for (const out of seen.flush()) controller.enqueue(out);
             if (live.get(liveKey)?.requestId === requestId)
               live.delete(liveKey);
           },
@@ -4128,7 +4187,7 @@ export function chatTurnDefinition(
                   host.hooks?.transformChunk?.(synthetic)
                 ) ?? synthetic;
               const startSeq = record(start);
-              seen.push(start);
+              const emittedStart = seen.push(start);
               // A new reply the model began with no start reaches the tabs as
               // the model sent it (a plain-text reply starts at its text);
               // a continuation's start marks it as one.
@@ -4141,7 +4200,7 @@ export function chatTurnDefinition(
                   messageId: continuing.id
                 });
               }
-              controller.enqueue(start);
+              for (const out of emittedStart) controller.enqueue(out);
             }
             started = true;
             const own =
@@ -4168,11 +4227,8 @@ export function chatTurnDefinition(
             // `input-available` on the input, and would lose the approval.
             const asked =
               next.type === "tool-input-available"
-                ? seen.find(
-                    (c) =>
-                      c.type === "tool-approval-request" &&
-                      (c as { toolCallId?: unknown }).toolCallId ===
-                        (next as { toolCallId?: unknown }).toolCallId
+                ? seen.approvalRequest(
+                    (next as { toolCallId?: unknown }).toolCallId
                   )
                 : undefined;
             // A provider that replays an earlier tool round trip (#1404)
@@ -4190,7 +4246,7 @@ export function chatTurnDefinition(
             if (split) sync.flush(streamId);
             for (const [at, out] of outs.entries()) {
               const seq = seqs ? seqs[at] : record(out);
-              seen.push(out);
+              const emitted = seen.push(out);
               checkAnswered();
               // A continuation's chunks name the message they go into (D70).
               send({
@@ -4202,7 +4258,7 @@ export function chatTurnDefinition(
                   messageId: continuing.id
                 })
               });
-              controller.enqueue(out);
+              for (const coalesced of emitted) controller.enqueue(coalesced);
             }
           }
         })
@@ -4221,22 +4277,17 @@ export function chatTurnDefinition(
         // refused the request) leaves a call the user approved, and that
         // did not start, as it was: the tab's result for it can still
         // arrive and continue the reply.
-        const nothingRan =
-          failed !== undefined &&
-          seen.every((chunk) => CONTROL_CHUNKS.has(chunk.type));
+        const nothingRan = failed !== undefined && seen.allControl;
         const approvedBefore = new Map<string, UIMessage["parts"][number]>();
         if (nothingRan) {
           // Decided call by call: a call the stream says nothing about did
           // not start. One whose result the stream holds keeps that result.
-          const inStream = new Set(
-            seen.map((chunk) => (chunk as { toolCallId?: unknown }).toolCallId)
-          );
           for (const part of continuingBefore) {
             const call = part as { toolCallId?: unknown; state?: unknown };
             if (
               typeof call.toolCallId === "string" &&
               call.state === "approval-responded" &&
-              !inStream.has(call.toolCallId)
+              !seen.hasToolCallId(call.toolCallId)
             ) {
               approvedBefore.set(call.toolCallId, structuredClone(part));
             }
@@ -4260,7 +4311,9 @@ export function chatTurnDefinition(
             (part) => settleInterruptedPart(part as never) as typeof part
           )
         };
-        const soFar = await messageOf(streamOf(seen), base).catch(() => base);
+        const soFar = await messageOf(streamOf(seen.chunks()), base).catch(
+          () => base
+        );
         const settled =
           soFar &&
           stripTrailingReasoning({
@@ -4365,7 +4418,7 @@ export function chatTurnDefinition(
         const own = error instanceof Error ? error.message : String(error);
         const inBand = error instanceof InBandStreamError;
         // A reply that failed as it streamed says so, as it always has.
-        if (seen.length > 0 || inBand) {
+        if (seen.hasAny || inBand) {
           publish("chat:request:failed", {
             requestId,
             stage: "stream",

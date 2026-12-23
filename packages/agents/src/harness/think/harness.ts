@@ -58,7 +58,7 @@ import { Tasks } from "../../tasks/tasks";
 // (a partial reply being continued is a prefill, which some providers
 // reject or restart from): the chat module's one message, for every host.
 import { CONTINUE_CHECKPOINT_PROMPT } from "../../chat/continue-checkpoint";
-import { joinedDeltas } from "../../chat/joined-deltas";
+import { deltaJoiner, joinedDeltas } from "../../chat/joined-deltas";
 import { classifyProviderError } from "../../chat/provider-errors";
 import {
   MAX_FRAMEWORK_METADATA_BYTES,
@@ -4897,7 +4897,15 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
           waitsOnClient(reply)
         );
         if (action._tag === "call-model") {
+          const chunkJoiner = deltaJoiner();
           const chunks: UIMessageChunk[] = [];
+          const noteChunk = (chunk: UIMessageChunk) => {
+            for (const out of chunkJoiner.push(chunk)) chunks.push(out);
+          };
+          const allChunks = (): UIMessageChunk[] => {
+            for (const out of chunkJoiner.end()) chunks.push(out);
+            return chunks;
+          };
           const stall = new AbortController();
           const calling = this.#modelCall(
             call,
@@ -4929,7 +4937,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
             if (begun && !signal.aborted) {
               const start = startAhead();
               started = true;
-              chunks.push(start);
+              noteChunk(start);
               yield start;
             }
           }
@@ -4993,7 +5001,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
               // round trip, #1404), is not a new call: it is dropped, so
               // the call it repeats keeps its state and its outcome.
               if (isReplayChunk(held, chunk as StreamChunkData)) continue;
-              chunks.push(chunk);
+              noteChunk(chunk);
               live.hideReasoning = model.hideReasoning;
               if (model.hideReasoning && chunk.type.startsWith("reasoning")) {
                 continue;
@@ -5022,7 +5030,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
                   reply
                 );
                 if (request) {
-                  chunks.push(request);
+                  noteChunk(request);
                   yield request;
                 }
               }
@@ -5071,7 +5079,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
           }
           if (failure !== undefined) {
             // What the failed call streamed is part of the reply kept.
-            const streamed = await continued(reply, chunks);
+            const streamed = await continued(reply, allChunks());
             if (streamed) live.reply = settledPartial(streamed);
             // A stall is an interruption: the next attempt continues. The
             // app hears of it first, as Think publishes it, so a stop it
@@ -5145,7 +5153,7 @@ export class ThinkHarness<TOOLS extends ToolSet = ToolSet>
             }
             throw new ModelCallError(kind, failure);
           }
-          reply = await continued(reply, chunks);
+          reply = await continued(reply, allChunks());
           if (!reply) throw new Error("The model call produced no message");
           // What the host said of a call whose approval was asked in the
           // stream is kept on the call, as when it is asked at its turn.
