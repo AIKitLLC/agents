@@ -260,7 +260,7 @@ describe("chatTurnDefinition", () => {
     expect(many).toBe(few);
   });
 
-  it("resets per-attempt seen state across an overflow retry", async () => {
+  it("preserves attempt 1 streamed parts across an overflow retry when attempt 2 fails", async () => {
     const stub = env.ChatTurnHostObject.getByName(crypto.randomUUID());
     await runInDurableObject(stub, async (instance: ChatTurnHostObject) => {
       await instance.lifecycle.start();
@@ -277,35 +277,33 @@ describe("chatTurnDefinition", () => {
         respond: async () => {
           calls++;
           if (calls === 1) {
-            return new ReadableStream<UIMessageChunk>({
-              start(controller) {
-                controller.enqueue({
-                  type: "start",
-                  messageId: "a-overflow-1"
-                });
-                controller.enqueue({
-                  type: "tool-input-start",
-                  toolCallId: "c-stale",
-                  toolName: "search"
-                });
-                controller.enqueue({
-                  type: "tool-input-available",
-                  toolCallId: "c-stale",
-                  toolName: "search",
-                  input: { q: "stale" }
-                });
-                controller.enqueue({ type: "text-start", id: "t1" });
-                controller.enqueue({
-                  type: "text-delta",
-                  id: "t1",
-                  delta: "stale-attempt "
-                });
-                controller.error(new Error("context too long"));
-              }
-            });
+            return (async function* (): AsyncGenerator<UIMessageChunk> {
+              yield { type: "start", messageId: "a-overflow-1" };
+              yield {
+                type: "tool-input-start",
+                toolCallId: "c-stale",
+                toolName: "search"
+              };
+              yield {
+                type: "tool-input-available",
+                toolCallId: "c-stale",
+                toolName: "search",
+                input: { q: "stale" }
+              };
+              yield { type: "text-start", id: "t1" };
+              yield {
+                type: "text-delta",
+                id: "t1",
+                delta: "stale-attempt "
+              };
+              // Let the chained TransformStream deliver attempt 1 chunks
+              // into `seen` before throwing overflow.
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              throw new Error("context too long");
+            })();
           }
           return (async function* (): AsyncGenerator<UIMessageChunk> {
-            yield { type: "start", messageId: "a-retry-2" };
+            yield { type: "start", messageId: "a-overflow-1" };
             yield { type: "text-start", id: "t2" };
             yield { type: "text-delta", id: "t2", delta: "fresh-" };
             yield { type: "text-delta", id: "t2", delta: "reply" };
@@ -329,21 +327,21 @@ describe("chatTurnDefinition", () => {
         }
       })(
         { trigger: "submit-message", questionId: "u1" },
-        laterAttempt("run-overflow-reset", 1)
+        laterAttempt("run-overflow-preserve", 1)
       );
       expect(result).toMatchObject({
         status: "error",
-        messageId: "a-retry-2"
+        messageId: "a-overflow-1"
       });
-      expect(retryReplyId).toBe("a-retry-2");
-      expect(retryWaiting).toEqual([]);
+      expect(retryReplyId).toBe("a-overflow-1");
+      expect(retryWaiting).toEqual(["c-stale"]);
       expect(retrySnapshotText).toContain("fresh-reply");
-      expect(retrySnapshotText).not.toContain("stale-attempt");
+      expect(retrySnapshotText).toContain("stale-attempt");
       const history = await instance.sessions.session("s1").getHistory();
-      const stored = history.find((m) => m.id === "a-retry-2");
+      const stored = history.find((m) => m.id === "a-overflow-1");
       expect(JSON.stringify(stored)).toContain("fresh-reply");
-      expect(JSON.stringify(stored)).not.toContain("stale-attempt");
-      expect(JSON.stringify(stored)).not.toContain("c-stale");
+      expect(JSON.stringify(stored)).toContain("stale-attempt");
+      expect(JSON.stringify(stored)).toContain("c-stale");
     });
   });
 

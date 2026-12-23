@@ -60,8 +60,8 @@ function materializeRun(run: DeltaRun): UIMessageChunk {
  * carrying an unrecognized extra field.
  *
  * @returns `push`, which returns the chunks to pass on for one more chunk
- *   (none while a run goes on), `peek`, the run still held without ending
- *   it, and `end`, the run still held (clearing it).
+ *   (none while standard delta runs continue), `peek`, the runs still held
+ *   without ending them, and `end`, the runs still held (clearing them).
  * @internal
  */
 export function deltaJoiner(): {
@@ -69,12 +69,13 @@ export function deltaJoiner(): {
   peek(): UIMessageChunk[];
   end(): UIMessageChunk[];
 } {
-  let run: DeltaRun | undefined;
-  const peek = (): UIMessageChunk[] => (run ? [materializeRun(run)] : []);
+  const runs = new Map<string, DeltaRun>();
+  const peek = (): UIMessageChunk[] =>
+    runs.size > 0 ? Array.from(runs.values(), materializeRun) : [];
   const end = (): UIMessageChunk[] => {
-    if (!run) return [];
-    const out = [materializeRun(run)];
-    run = undefined;
+    if (runs.size === 0) return [];
+    const out = Array.from(runs.values(), materializeRun);
+    runs.clear();
     return out;
   };
   return {
@@ -102,26 +103,31 @@ export function deltaJoiner(): {
           typeof delta === "string" &&
           hasOnlyKnownDeltaKeys(record, spec.idKey, spec.textKey)
         ) {
-          const before =
-            run && (run.type !== spec.type || run.id !== id) ? end() : [];
-          run ??= {
-            type: spec.type,
-            idKey: spec.idKey,
-            id,
-            textKey: spec.textKey,
-            deltas: [],
-            hasProviderMetadata: false
-          };
+          const key = `${spec.type}\u0000${id}`;
+          let run = runs.get(key);
+          if (!run) {
+            run = {
+              type: spec.type,
+              idKey: spec.idKey,
+              id,
+              textKey: spec.textKey,
+              deltas: [],
+              hasProviderMetadata: false
+            };
+            runs.set(key, run);
+          }
           run.deltas.push(delta);
           const providerMetadata = record.providerMetadata;
           if (providerMetadata != null) {
             run.providerMetadata = providerMetadata;
             run.hasProviderMetadata = true;
           }
-          return before;
+          return [];
         }
       }
-      return [...end(), chunk];
+      const out = end();
+      out.push(chunk);
+      return out;
     },
     peek,
     end
