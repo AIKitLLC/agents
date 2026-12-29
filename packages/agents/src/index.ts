@@ -406,6 +406,29 @@ registerInternalConnectionKeys(
  */
 const _sendIdentityWarnedClasses = new WeakSet<Function>();
 
+/**
+ * Caches placeholder SQL query strings for frozen tagged template literal
+ * arrays so repeated `Agent.sql` calls avoid rebuilding the query text.
+ */
+const sqlQueryCache = new WeakMap<TemplateStringsArray, string>();
+
+function buildSqlQuery(
+  strings: TemplateStringsArray,
+  valueCount: number
+): string {
+  if (strings.length === 1 && valueCount === 0) {
+    return strings[0];
+  }
+  let query = "";
+  for (let i = 0; i < strings.length; i++) {
+    query += strings[i];
+    if (i < valueCount) {
+      query += "?";
+    }
+  }
+  return query;
+}
+
 // `isDurableObjectCodeUpdateReset` / `isPlatformTransientError` live in
 // ./retries and remain re-exported from the package root so higher layers
 // classify platform failures with the same matcher instead of drifting copies.
@@ -859,14 +882,24 @@ export class Agent<
   ) {
     let query = "";
     try {
-      // Construct the SQL query with placeholders
-      query = strings.reduce(
-        (acc, str, i) => acc + str + (i < values.length ? "?" : ""),
-        ""
-      );
+      // Tagged template literal arrays are frozen singletons per call site.
+      // Bypass the cache for synthetic mutable arrays or mismatched arities.
+      if (values.length === strings.length - 1) {
+        const cached = sqlQueryCache.get(strings);
+        if (cached !== undefined) {
+          query = cached;
+        } else {
+          query = buildSqlQuery(strings, values.length);
+          if (Object.isFrozen(strings)) {
+            sqlQueryCache.set(strings, query);
+          }
+        }
+      } else {
+        query = buildSqlQuery(strings, values.length);
+      }
 
       // Execute the SQL query with the provided values
-      return [...this.ctx.storage.sql.exec(query, ...values)] as T[];
+      return this.ctx.storage.sql.exec(query, ...values).toArray() as T[];
     } catch (e) {
       throw new SqlError(query, e);
     }
